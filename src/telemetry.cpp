@@ -154,3 +154,19 @@ void Telemetry::update(uint32_t now) {
    connected_ = true;
    mqtt.loop();
 }
+
+void Telemetry::closeConnection() {
+   // Releases BOTH the MQTT session and the BearSSL buffers/context of the ThingsBoard TLS client:
+   // WiFiClientSecureCtx::stop() calls _freeSSL() (WiFiClientSecureBearSSL.cpp:202), returning the
+   // RX/TX buffers (~5018 B with 4096/512) and the SSL context to the heap. update() reconnects on
+   // its own, so this is a safe, temporary release - used before the OTA version check, whose TLS
+   // handshake + ArduinoJson parse need the room (with ThingsBoard up the free heap fell to ~2744 B
+   // and the parser then stored through a null pointer -> Exception 29 / reboot).
+   mqtt.disconnect();
+   tlsClient.stop();
+   connected_ = false;
+   lastMqttAttempt_ = 0; // let the next update() reconnect immediately
+
+   Serial.printf("[%lu] TB: conexao TLS liberada (heap=%u maxblock=%u)\n", static_cast<unsigned long>(millis()),
+                 static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMaxFreeBlockSize()));
+}

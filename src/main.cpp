@@ -488,6 +488,13 @@ namespace {
          // not delivered again after the reset.
          String remoteVersion;
          String assetUrl;
+
+         // Release the ThingsBoard TLS buffers/context BEFORE the check. It runs with Telegram and
+         // ThingsBoard connected, and its own TLS handshake leaves the heap at ~2744 B - not enough
+         // for the ArduinoJson parse, which then stored through a null pointer (Exception 29/reboot).
+         // telemetry.update() reconnects on a later loop pass.
+         telemetry.closeConnection();
+
          const Ota::VersionStatus version = ota.checkVersion(remoteVersion, assetUrl);
 
          if (version == Ota::VersionStatus::Unknown) {
@@ -1023,8 +1030,8 @@ namespace {
       // Consume the request BEFORE attempting the update: a failed download, a power cut or
       // a watchdog reset then cannot trigger another automatic attempt on the next boot.
       persisted.otaRequested = false;
-      // If the update completes, ESPhttpUpdate reboots the device and the next boot reports
-      // this as the reset reason.
+      // Set optimistically: if the update completes, the device reboots and the next boot reports
+      // this as the reset reason. If it fails, Ota::run() returns and it is cleared right below.
       persisted.pendingBootReason = BOOT_REASON_OTA;
       saveState();
 
@@ -1195,6 +1202,12 @@ void setup() {
 
    Serial.println();
    Serial.println("Boot Monitora_DG");
+
+   // Identificacao inequivoca da imagem em execucao (o md5 muda com qualquer byte do firmware),
+   // correlacionavel com firmware.bin/firmware.elf (getSketchMD5 = MD5 de flash[0, getSketchSize())).
+   Serial.printf("BOOT ID: fw=%s md5=%s core=%s sdk=%s size=%u\n",
+                 FIRMWARE_VERSION, ESP.getSketchMD5().c_str(), ESP.getCoreVersion().c_str(), ESP.getSdkVersion(),
+                 static_cast<unsigned>(ESP.getSketchSize()));
 
    // Instrumentation round: capture stack-thunk refcount/pointer at the very start of setup().
    // A non-zero refcnt / non-null stack_thunk_ptr here proves the 6200 B thunk was already

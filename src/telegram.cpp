@@ -8,6 +8,7 @@
 #include "credentials.h"
 #include "heap_diag.h"
 #include "tg_commands.h"
+#include "tg_updates.h"
 
 namespace {
    constexpr char TELEGRAM_HOST[] = "api.telegram.org";
@@ -942,19 +943,50 @@ Telegram::DeleteResult Telegram::deleteMessage(int32_t messageId) {
 }
 
 void Telegram::processUpdates(const String &response) {
+   // Diagnostic-only: instant this poll started and the offset BEFORE processing, so a frozen
+   // offset is visible in a single line.
+   const uint32_t diagStart = millis();
+   const int32_t offsetBefore = updateOffset_;
+
    const int jsonStart = response.indexOf("{\"ok\"");
 
    if (jsonStart < 0) {
+      // Diagnostic-only: the reply carried no Telegram API object at all.
+      Serial.printf("[%lu] TG UPD JSON parse=NO_OBJECT bytes=%u\n", static_cast<unsigned long>(millis()), static_cast<unsigned>(response.length()));
       return;
    }
 
-   DynamicJsonDocument doc(8192);
+   // Keep ONLY the fields the processing reads (see tg_updates.h). Everything else Telegram sends
+   // (from, date, entities, reply_to_message, ...) is dropped by the parser, so the document below
+   // is a fraction of the old 8192 and fits the small contiguous block available while polling.
+   StaticJsonDocument<TG_UPD_FILTER_CAPACITY> filter;
+   buildGetUpdatesFilter(filter.to<JsonObject>());
+   const bool filterOverflow = filter.overflowed();
 
-   if (deserializeJson(doc, response.substring(jsonStart))) {
+   DynamicJsonDocument doc(TG_UPD_DOC_CAPACITY);
+
+   const DeserializationError jsonErr = deserializeJson(doc, response.substring(jsonStart), DeserializationOption::Filter(filter));
+
+   if (jsonErr) {
+      // Diagnostic-only: capacity, overflow flag and the parser error are reported explicitly, so
+      // a heap/allocation failure ("NoMemory") is told apart from a malformed body
+      // ("InvalidInput"/"IncompleteInput"). The body itself is NEVER printed.
+      Serial.printf("[%lu] TG UPD JSON doc_capacity=%u filter_capacity=%u overflow=%d filter_overflow=%d parse=FAIL err=%s\n",
+                    static_cast<unsigned long>(millis()), static_cast<unsigned>(doc.capacity()), static_cast<unsigned>(filter.capacity()),
+                    doc.overflowed() ? 1 : 0, filterOverflow ? 1 : 0, jsonErr.c_str());
       return;
    }
+
+   // Diagnostic-only: a parse that succeeded but OVERFLOWED the document silently drops values -
+   // exactly the case that would freeze the offset with no transport error at all.
+   Serial.printf("[%lu] TG UPD JSON doc_capacity=%u filter_capacity=%u overflow=%d filter_overflow=%d parse=OK\n",
+                 static_cast<unsigned long>(millis()), static_cast<unsigned>(doc.capacity()), static_cast<unsigned>(filter.capacity()),
+                 doc.overflowed() ? 1 : 0, filterOverflow ? 1 : 0);
 
    if (!(doc["ok"] | false)) {
+      // Diagnostic-only: the API itself refused the poll (ok=false).
+      Serial.printf("[%lu] TG UPD JSON ok=false error_code=%d\n", static_cast<unsigned long>(millis()), doc["error_code"] | 0);
+
       // A getUpdates() refused by the API (bad token, webhook set) is surfaced the same way,
       // so the caller of the poll can tell it apart from a transport problem.
       noteApiResult(doc["error_code"] | 0, doc["description"] | "", doc["parameters"]["retry_after"] | 0);
@@ -963,8 +995,38 @@ void Telegram::processUpdates(const String &response) {
 
    JsonArray results = doc["result"].as<JsonArray>();
 
+   // Diagnostic-only counters for this batch (no behavioural effect).
+   const size_t batchCount = results.size();
+   uint32_t iterated = 0;
+   uint32_t chatMatch = 0;
+   uint32_t commands = 0;
+   int64_t idMin = 0;
+   int64_t idMax = 0;
+   bool haveId = false;
+
    for (JsonObject update : results) {
       updateOffset_ = update["update_id"].as<int32_t>() + 1;
+
+      // Diagnostic-only: 64-bit-safe read of the SAME field, so a value the functional int32_t
+      // read above would narrow stays visible. Never used to set the offset. fits_int32=0 is
+      // exactly the case where that functional conversion is lossy.
+      const int64_t id64 = update["update_id"].as<int64_t>();
+      const bool idFitsInt32 = (id64 >= 0) && (id64 <= static_cast<int64_t>(INT32_MAX));
+
+      if (!haveId) {
+         idMin = idMax = id64;
+         haveId = true;
+      } else {
+         if (id64 < idMin) {
+            idMin = id64;
+         }
+         if (id64 > idMax) {
+            idMax = id64;
+         }
+      }
+
+      const bool hasMessage = !update["message"].isNull();
+      const bool hasChatId = !update["message"]["chat"]["id"].isNull();
 
       const char *text = update["message"]["text"] | "";
 
@@ -972,18 +1034,42 @@ void Telegram::processUpdates(const String &response) {
       // compared numerically: read as a string the number yields the default "" and
       // every message would be dropped by the check below.
       const long long chatId = update["message"]["chat"]["id"] | 0LL;
+      const bool onActiveChat = (chatId == strtoll(ACTIVE_TELEGRAM_CHAT_ID, nullptr, 10));
+
+      // Diagnostic-only: shape of this update. Never prints the chat number, the message text,
+      // any credential or the JSON body; the chat is reported only as MATCH/MISMATCH.
+      Serial.printf("[%lu] TG UPD ITEM n=%u id64=%lld fits_int32=%d message=%d chat_id=%d chat=%s text=%d\n",
+                    static_cast<unsigned long>(millis()), static_cast<unsigned>(iterated), static_cast<long long>(id64), idFitsInt32 ? 1 : 0,
+                    hasMessage ? 1 : 0, hasChatId ? 1 : 0, onActiveChat ? "MATCH" : "MISMATCH", (text[0] != '\0') ? 1 : 0);
+
+      ++iterated;
 
       if (chatId != strtoll(ACTIVE_TELEGRAM_CHAT_ID, nullptr, 10)) {
          continue;
       }
 
+      ++chatMatch;
+
       String command = String(text);
       command.trim();
       command.toLowerCase();
 
+      // Diagnostic-only: count recognised commands WITHOUT touching the switch below.
+      if (classifyTgCommand(command.c_str()) != TgCommand::None) {
+         ++commands;
+      }
+
       // The mapping lives in the pure classifyTgCommand() (tg_commands.h) so the host tests cover
       // the recognition of every command. trim() + toLowerCase() above are the same normalisation
       // the previous string comparisons used, so /reboot and /ota behave exactly as before.
+      // Diagnostic-only: final classification for a message that came from the active chat.
+      const TgCommand cmdClass = classifyTgCommand(command.c_str());
+      const char *cmdName = (cmdClass == TgCommand::Reboot)     ? "REBOOT"
+                            : (cmdClass == TgCommand::Ota)      ? "OTA"
+                            : (cmdClass == TgCommand::Status)   ? "STATUS"
+                                                                : "NONE";
+      Serial.printf("[%lu] TG UPD ITEM chat=MATCH class=%s\n", static_cast<unsigned long>(millis()), cmdName);
+
       switch (classifyTgCommand(command.c_str())) {
          case TgCommand::Reboot:
             rebootRequested_ = true;
@@ -999,6 +1085,15 @@ void Telegram::processUpdates(const String &response) {
             break;
       }
    }
+
+   // Diagnostic-only: batch summary. `ignored` counts messages from the active chat that were not
+   // a recognised command; offset_before/after exposes whether the functional offset moved at all.
+   Serial.printf("[%lu] TG UPD RESULT received=%u processed=%u chat_match=%u commands=%u ignored=%u "
+                 "offset_before=%ld offset_after=%ld id_min=%lld id_max=%lld dur=%lums\n",
+                 static_cast<unsigned long>(millis()), static_cast<unsigned>(batchCount), static_cast<unsigned>(iterated), static_cast<unsigned>(chatMatch),
+                 static_cast<unsigned>(commands), static_cast<unsigned>(chatMatch - commands), static_cast<long>(offsetBefore),
+                 static_cast<long>(updateOffset_), static_cast<long long>(idMin), static_cast<long long>(idMax),
+                 static_cast<unsigned long>(millis() - diagStart));
 }
 
 void Telegram::update(uint32_t now) {
@@ -1030,7 +1125,18 @@ void Telegram::update(uint32_t now) {
          "&limit=5&timeout=0";
    }
 
-   if (request("getUpdates", query, response, false)) {
+   // Diagnostic-only: exactly what this poll sends (offset -1 is the first poll) and whether it
+   // is the first poll. Never prints the token or the URL.
+   Serial.printf("[%lu] TG UPD REQUEST offset=%ld first=%d\n", static_cast<unsigned long>(millis()),
+                 static_cast<long>(firstPoll_ ? -1 : updateOffset_), firstPoll_ ? 1 : 0);
+
+   const bool framed = request("getUpdates", query, response, false);
+
+   // Diagnostic-only: body size and transport framing of the reply (the exact values under watch).
+   Serial.printf("[%lu] TG UPD RESPONSE bytes=%u framed=%d\n", static_cast<unsigned long>(millis()), static_cast<unsigned>(response.length()),
+                 framed ? 1 : 0);
+
+   if (framed) {
       processUpdates(response);
       firstPoll_ = false;
    }

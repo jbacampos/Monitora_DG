@@ -20,7 +20,8 @@ constexpr char DEVICE_ID[] = "DG-01";
 // The communication modules never choose an environment themselves: they consume
 // the ACTIVE_* constants defined in credentials.h, which are derived from this
 // flag. Nothing has to be commented/uncommented anywhere else. The GitHub token
-// used by /ota (TELEGRAM_REPO_TOKEN) is INDEPENDENT of this flag.
+// used by /ota (GITHUB_OTA_TOKEN, a GITHUB personal access token - NOT a Telegram credential) is
+// INDEPENDENT of this flag.
 // -----------------------------------------------------------------------------
 
 constexpr bool TEST_MODE = true; // true = test, false = production

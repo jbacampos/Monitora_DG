@@ -9,7 +9,8 @@
 // on its own.
 //
 // The raw values live in the Git-ignored secrets.h (never versioned). The GitHub token used by
-// /ota (TELEGRAM_REPO_TOKEN) is INDEPENDENT of TEST_MODE and is referenced directly by ota.cpp.
+// /ota (GITHUB_OTA_TOKEN: GitHub personal access token, NOT a Telegram credential) is INDEPENDENT of
+// TEST_MODE and is referenced directly by ota.cpp.
 #include "config.h"
 #include "env_tag.h"
 #include "secrets.h"

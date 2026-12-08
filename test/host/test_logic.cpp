@@ -23,12 +23,27 @@
 #include "env_tag.h"
 #include "input_group.h"
 #include "ota_asset.h"
+#include "ota_body.h"
 #include "state_store.h"
 #include "status_msg.h"
 #include "sticker_maint.h"
 #include "tg_commands.h"
 #include "tg_maint.h"
 #include "types.h"
+
+// The getUpdates() parsing tests need ArduinoJson. It is header-only and works on the host, so
+// they are compiled whenever its headers are reachable (add its include path to the build, e.g.
+//   g++ -std=c++17 -Wall -Wextra -Iinclude -I<arduinojson>/src test/host/test_logic.cpp ...
+// Without that path the rest of this harness still builds and runs; only these tests are skipped.
+#if defined(__has_include)
+#if __has_include(<ArduinoJson.h>)
+#define HAVE_TG_UPDATES_TESTS 1
+#endif
+#endif
+
+#ifdef HAVE_TG_UPDATES_TESTS
+#include "tg_updates.h"
+#endif
 
 namespace {
 int failures = 0;
@@ -873,6 +888,181 @@ void testEnvironmentSelection() {
    EXPECT(!envTagConflicts(ENV_TAG_NONE, ENV_TAG_TEST));
 }
 
+// ---------------------------------------------------------------------------------------------
+// OTA version read: the effective byte cap and the decision table that turns the raw read/parse
+// signals into ONE outcome. This is the logic that replaced the single-block getString().
+// ---------------------------------------------------------------------------------------------
+void testOtaBodyPolicy() {
+   constexpr size_t kLimit = 16384; // OTA_VERSION_BODY_MAX
+
+   // Effective cap: never above the limit, and never above a known Content-Length.
+   EXPECT(OtaBody::effectiveCap(kLimit, -1) == kLimit);  // no Content-Length
+   EXPECT(OtaBody::effectiveCap(kLimit, 0) == kLimit);   // zero means unknown
+   EXPECT(OtaBody::effectiveCap(kLimit, 3296) == 3296);  // the observed reply
+   EXPECT(OtaBody::effectiveCap(kLimit, 20000) == kLimit);
+
+   // classify(): every outcome the read site can produce.
+   // A) complete, valid, within the limit.
+   EXPECT(OtaBody::classify(3296, false, true, false, false, true) == OtaBody::Outcome::Ok);
+   // B) zero body bytes (empty reply or an immediate read failure).
+   EXPECT(OtaBody::classify(0, false, false, false, false, false) == OtaBody::Outcome::Empty);
+   EXPECT(OtaBody::classify(0, false, true, false, false, true) == OtaBody::Outcome::Empty);
+   // C) the byte cap was reached while reading.
+   EXPECT(OtaBody::classify(kLimit, true, false, false, true, false) == OtaBody::Outcome::TooLarge);
+   // D) the parse document could not hold the filtered fields.
+   EXPECT(OtaBody::classify(512, false, false, true, false, false) == OtaBody::Outcome::NoMemory);
+   // E) malformed JSON.
+   EXPECT(OtaBody::classify(100, false, false, false, false, false) == OtaBody::Outcome::InvalidJson);
+   // F) the value was cut before it completed (truncation/timeout) -> never a success.
+   EXPECT(OtaBody::classify(100, false, false, false, true, false) == OtaBody::Outcome::Incomplete);
+   // G) a complete value that did not end where the body should have -> not a success either.
+   EXPECT(OtaBody::classify(100, false, true, false, false, false) == OtaBody::Outcome::Incomplete);
+
+   // Every outcome has a distinct name (used verbatim by the diagnostic log).
+   EXPECT(strcmp(OtaBody::name(OtaBody::Outcome::Ok), "ok") == 0);
+   EXPECT(strcmp(OtaBody::name(OtaBody::Outcome::TooLarge), "too_large") == 0);
+   EXPECT(strcmp(OtaBody::name(OtaBody::Outcome::InvalidJson), "invalid_json") == 0);
+   EXPECT(strcmp(OtaBody::name(OtaBody::Outcome::Incomplete), "incomplete") == 0);
+   EXPECT(strcmp(OtaBody::name(OtaBody::Outcome::NoMemory), "no_memory") == 0);
+   EXPECT(strcmp(OtaBody::name(OtaBody::Outcome::StreamError), "stream_error") == 0);
+   EXPECT(strcmp(OtaBody::name(OtaBody::Outcome::Empty), "empty") == 0);
+}
+
+#ifdef HAVE_TG_UPDATES_TESTS
+// ---------------------------------------------------------------------------------------------
+// getUpdates() JSON parsing. These tests use the SAME document capacity and the SAME
+// DeserializationOption::Filter the firmware uses (tg_updates.h), so a sizing or filter change
+// that breaks the real parser also breaks these tests.
+// ---------------------------------------------------------------------------------------------
+struct UpdView {
+   int64_t updateId;
+   bool hasMessage;
+   long long chatId;
+   const char *text;
+};
+
+// Mirrors exactly what Telegram::processUpdates() reads from a reply. Returns the number of
+// updates, or UINT32_MAX when the JSON could not be parsed.
+uint32_t parseUpdates(const char *json, UpdView *out, uint32_t outCap, bool &overflowed) {
+   static StaticJsonDocument<TG_UPD_FILTER_CAPACITY> filter;
+   filter.clear();
+   buildGetUpdatesFilter(filter.to<JsonObject>());
+
+   DynamicJsonDocument doc(TG_UPD_DOC_CAPACITY);
+   const DeserializationError err = deserializeJson(doc, json, DeserializationOption::Filter(filter));
+
+   overflowed = doc.overflowed();
+
+   if (err) {
+      return 0xFFFFFFFFu;
+   }
+
+   uint32_t n = 0;
+
+   for (JsonObject update : doc["result"].as<JsonArray>()) {
+      if (n >= outCap) {
+         break;
+      }
+
+      out[n].updateId = update["update_id"].as<int64_t>();
+      out[n].hasMessage = !update["message"].isNull();
+      out[n].chatId = update["message"]["chat"]["id"] | 0LL;
+      out[n].text = update["message"]["text"] | "";
+      ++n;
+   }
+
+   return n;
+}
+
+void testGetUpdatesParsing() {
+   constexpr long long kActiveChat = -1001234567890LL; // supergroup-shaped test chat (not a secret)
+
+   // The document must stay far below the old 8192 that could not be allocated.
+   EXPECT(TG_UPD_DOC_CAPACITY < 2048);
+
+   // 1) Valid reply without updates.
+   {
+      bool ov = true;
+      UpdView v[8];
+      EXPECT(parseUpdates("{\"ok\":true,\"result\":[]}", v, 8, ov) == 0);
+      EXPECT(!ov);
+   }
+
+   // 2) One update carrying a text message from the active chat.
+   {
+      bool ov = true;
+      UpdView v[8];
+      const char *json =
+         "{\"ok\":true,\"result\":[{\"update_id\":101,\"message\":{\"message_id\":9,\"from\":{\"id\":42},\"date\":1700000000,"
+         "\"text\":\"/reboot\",\"chat\":{\"id\":-1001234567890,\"type\":\"supergroup\"}}}]}";
+      EXPECT(parseUpdates(json, v, 8, ov) == 1);
+      EXPECT(!ov);
+      EXPECT(v[0].updateId == 101);
+      EXPECT(v[0].hasMessage);
+      EXPECT(v[0].chatId == kActiveChat);
+      EXPECT(strcmp(v[0].text, "/reboot") == 0);
+      EXPECT(classifyTgCommand(v[0].text) == TgCommand::Reboot);
+   }
+
+   // 3) Several updates in one reply.
+   {
+      bool ov = true;
+      UpdView v[8];
+      const char *json =
+         "{\"ok\":true,\"result\":[{\"update_id\":201,\"message\":{\"text\":\"/ota\",\"chat\":{\"id\":-1001234567890}}},"
+         "{\"update_id\":202,\"message\":{\"text\":\"/s\",\"chat\":{\"id\":-1001234567890}}},"
+         "{\"update_id\":203,\"message\":{\"text\":\"ola\",\"chat\":{\"id\":-1001234567890}}}]}";
+      EXPECT(parseUpdates(json, v, 8, ov) == 3);
+      EXPECT(!ov);
+      EXPECT(v[0].updateId == 201 && v[1].updateId == 202 && v[2].updateId == 203);
+      EXPECT(classifyTgCommand(v[0].text) == TgCommand::Ota);
+      EXPECT(classifyTgCommand(v[1].text) == TgCommand::Status);
+      EXPECT(classifyTgCommand(v[2].text) == TgCommand::None);
+   }
+
+   // 4) A message from ANOTHER chat keeps its own id (the caller's filter drops it).
+   {
+      bool ov = true;
+      UpdView v[8];
+      const char *json = "{\"ok\":true,\"result\":[{\"update_id\":301,\"message\":{\"text\":\"/reboot\",\"chat\":{\"id\":-999}}}]}";
+      EXPECT(parseUpdates(json, v, 8, ov) == 1);
+      EXPECT(v[0].chatId != kActiveChat); // MISMATCH -> the caller would skip it
+   }
+
+   // 5) Invalid JSON is reported as a parse failure (never as "no updates").
+   {
+      bool ov = false;
+      UpdView v[8];
+      EXPECT(parseUpdates("{\"ok\":true, \"result\": [ ", v, 8, ov) == 0xFFFFFFFFu);
+   }
+
+   // 6) Extra unused fields are dropped without disturbing the kept ones.
+   {
+      bool ov = true;
+      UpdView v[8];
+      const char *json =
+         "{\"ok\":true,\"result\":[{\"update_id\":401,\"message\":{\"message_id\":1,\"from\":{\"id\":7,\"first_name\":\"X\","
+         "\"language_code\":\"pt\"},\"date\":1700000001,\"text\":\"/s\",\"entities\":[{\"type\":\"bot_command\",\"offset\":0,\"length\":2}],"
+         "\"reply_to_message\":{\"text\":\"muito\"},\"chat\":{\"id\":-1001234567890,\"type\":\"supergroup\",\"title\":\"G\"}}}]}";
+      EXPECT(parseUpdates(json, v, 8, ov) == 1);
+      EXPECT(!ov);
+      EXPECT(v[0].updateId == 401);
+      EXPECT(v[0].chatId == kActiveChat);
+      EXPECT(strcmp(v[0].text, "/s") == 0);
+   }
+
+   // 7) An update_id above INT32_MAX is read whole by the 64-bit read the diagnostics use (the
+   //    functional int32_t read is untouched by this change; this only documents the value).
+   {
+      bool ov = true;
+      UpdView v[8];
+      const char *json = "{\"ok\":true,\"result\":[{\"update_id\":3000000000,\"message\":{\"text\":\"/s\",\"chat\":{\"id\":-1001234567890}}}]}";
+      EXPECT(parseUpdates(json, v, 8, ov) == 1);
+      EXPECT(v[0].updateId == 3000000000LL);
+   }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -894,6 +1084,11 @@ int main() {
    testBootReason();
    testAssetSelection();
    testEnvironmentSelection();
+   testOtaBodyPolicy();
+
+#ifdef HAVE_TG_UPDATES_TESTS
+   testGetUpdatesParsing();
+#endif
 
    printf("\n%d verificacoes, %d falha(s)\n", checks, failures);
 
